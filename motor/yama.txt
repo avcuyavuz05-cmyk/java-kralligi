@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""TeaVM'in hazır kitaplığındaki birkaç sınıfı gerçek Java gibi davranacak şekilde değiştirir.
+Kullanım: yama.py <teavm sources+jar klasörü> <orijinal .bin klasörü> <çıktı klasörü>
+Çıktı, her satırda bir sınıf olan JSON'dur: [yol, base64].
+Hata mesajları, Iterator.remove, Optional.toString ve akışın ikinci kez kullanılması JDK ile aynı olur."""
+import base64, gzip, json, struct, sys, re, subprocess, pathlib, zipfile, shutil
+tv, girdi, cikti = map(pathlib.Path, sys.argv[1:4])
+is_ = pathlib.Path('/tmp/yama'); shutil.rmtree(is_, ignore_errors=True); (is_/'src').mkdir(parents=True); (is_/'out').mkdir(); (is_/'jdk').mkdir()
+J = 'org/teavm/classlib/java/'; kay = {}
+zc, zk = zipfile.ZipFile(tv/'teavm-classlib-sources.jar'), zipfile.ZipFile(tv/'teavm-core-sources.jar')
+def oku(p, z=zc):
+    if p not in kay: kay[p] = z.read(p).decode()
+    return kay[p]
+def deg(p, *cift, z=zc):
+    s = oku(p, z)
+    for a, b in cift:
+        assert a in s, (p, a); s = s.replace(a, b)
+    kay[p] = s
+def ici(p, imza, a, b):
+    s = oku(p); i = s.index(imza); j = s.index(a, i); kay[p] = s[:j] + b + s[j+len(a):]
+IOB = '"Index " + index + " out of bounds for length " + '
+deg(J+'util/TIterator.java', ('void remove();', 'default void remove() {\n        throw new UnsupportedOperationException("remove");\n    }'))
+for t in ('', 'Double', 'Int', 'Long'):
+    deg(f'{J}util/TOptional{t}.java', (f'"Optional{t}.of(" + value + ")"', f'"Optional{t}[" + value + "]"'), (f'"Optional{t}.empty()"', f'"Optional{t}.empty"'))
+deg(J+'util/TOptional.java', ('throw new NoSuchElementException()', 'throw new NoSuchElementException("No value present")'))
+deg(J+'util/TArrayList.java', ('if (index < 0 || index >= size) {\n            throw new TIndexOutOfBoundsException();', f'if (index < 0 || index >= size) {{\n            throw new TIndexOutOfBoundsException({IOB}size);'),
+    ('if (index < 0 || index > size) {\n            throw new TIndexOutOfBoundsException();', 'if (index < 0 || index > size) {\n            throw new TIndexOutOfBoundsException("Index: " + index + ", Size: " + size);'))
+deg(J+'util/TObjects.java', ('index >= length) {\n            throw new IndexOutOfBoundsException();', f'index >= length) {{\n            throw new IndexOutOfBoundsException({IOB}length);'))
+p = J+'lang/TInteger.java'
+deg(p, ('throw new TNumberFormatException("String is null")', "throw new TNumberFormatException(\"Cannot parse null string: null\")"),
+    ('"String is empty"', '"For input string: \\"\\"" + (radix != 10 ? " under radix " + radix : "")'))
+s = oku(p); i = s.index('private static int parseIntImpl'); j = s.index('public static int parseInt(String s) throws')
+g = s[i:j]; m = 'throw new TNumberFormatException("For input string: \\"" + s.subSequence(beginIndex, endIndex) + "\\"" + (radix != 10 ? " under radix " + radix : ""));'
+g = re.sub(r'throw new TNumberFormatException\((?!"Illegal|"For input)[^;]*\);', lambda _: m, g); kay[p] = s[:i] + g + s[j:]
+p = J+'lang/TDouble.java'; s = oku(p); i = s.index('public static double parseDouble'); j = s.index('\n    public ', i+10)
+g = s[i:j].replace('if (string.isEmpty()) {\n            throw new NumberFormatException();', 'if (string.isEmpty()) {\n            throw new NumberFormatException("empty String");').replace('throw new NumberFormatException()', 'throw new NumberFormatException("For input string: \\"" + string + "\\"")'); kay[p] = s[:i] + g + s[j:]
+deg(J+'lang/TString.java', ('if (index < 0 || index >= charactersLength()) {\n            throw new TStringIndexOutOfBoundsException();', f'if (index < 0 || index >= charactersLength()) {{\n            throw new TStringIndexOutOfBoundsException({IOB}charactersLength());'),
+    ('        return new TString(fastCharArray(), beginIndex, endIndex - beginIndex);', '        if (beginIndex < 0 || beginIndex > endIndex || endIndex > length) {\n            throw new TStringIndexOutOfBoundsException("begin " + beginIndex + ", end " + endIndex + ", length " + length);\n        }\n        return new TString(fastCharArray(), beginIndex, endIndex - beginIndex);'))
+deg(J+'lang/TEnum.java', ('"Enum " + enumType + " does not have the " + name + " constant"', '"No enum constant " + enumType.getName().replace(\'$\', \'.\') + "." + name'))
+deg('org/teavm/backend/wasm/runtime/WasmGCSupport.java', ('new ArithmeticException()', 'new ArithmeticException("/ by zero")'), z=zk)
+# Akışlar bir kez kullanılır
+S = J+'util/stream/impl/'; T = S+'TSimpleStreamImpl.java'; K = '        kullan();\n'; s = oku(T)
+s = s.replace('implements TStream<T> {\n', '''implements TStream<T> {
+    boolean kullanildi;
+
+    final void kullan() {
+        if (kullanildi) {
+            throw new IllegalStateException("stream has already been operated upon or closed");
+        }
+        kullanildi = true;
+    }
+
+''', 1)
+OP = r'(    public (?:<[^(]*> )?[\w<>\[\], ?]+ (?:filter|map\w*|flatMap\w*|distinct|sorted|peek|limit|takeWhile|dropWhile|skip|forEachOrdered|reduce|collect|count|anyMatch|allMatch|findFirst|iterator|spliterator)\([^{]*\{\n)'
+s, n = re.subn(OP, lambda m: m[1] + K, s); assert n >= 25, n
+s = s.replace('toArray(IntFunction<A[]> generator) {\n', 'toArray(IntFunction<A[]> generator) {\n' + K); kay[T] = s
+for ad, alan in (('TSortedStreamImpl', 'sourceStream'), ('TMappingStreamImpl', 'sourceStream'), ('TMappingToDoubleStreamImpl', 'source'), ('TMappingToIntStreamImpl', 'source'), ('TMappingToLongStreamImpl', 'source')):
+    s = oku(S+ad+'.java'); s, n = re.subn(rf'^( +)((?:return |array = \(T\[\]\) ){alan}\.(?:count|toArray)\()', rf'\1{alan}.kullanildi = false;\n\1\2', s, flags=re.M); assert n == 1, ad; kay[S+ad+'.java'] = s
+for a, s in kay.items():
+    f = is_/'src'/a; f.parent.mkdir(parents=True, exist_ok=True); f.write_text(s)
+cp = ':'.join(str(x) for x in tv.glob('*.jar') if 'sources' not in x.name)
+subprocess.run(['javac', '-nowarn', '--release', '17', '-parameters', '-g', '-proc:none', '-cp', cp, '-d', str(is_/'out'), *(str(is_/'src'/a) for a in kay)], check=True)
+f = is_/'jdk/java/util/Iterator.java'; f.parent.mkdir(parents=True)
+f.write_text('package java.util;\nimport java.util.function.Consumer;\npublic interface Iterator<E> { boolean hasNext(); E next(); default void remove() { throw new UnsupportedOperationException("remove"); } default void forEachRemaining(Consumer<? super E> action) { while (hasNext()) action.accept(next()); } }\n')
+fd = is_/'jdk/java/io/FileDescriptor.java'; fd.parent.mkdir(parents=True); fd.write_text('package java.io;\npublic final class FileDescriptor { public FileDescriptor() {} public boolean valid() { return false; } public void sync() {} }\n')
+subprocess.run(['javac', '-nowarn', '-g:none', '--patch-module', f'java.base={is_}/jdk', '-d', str(is_/'jdkout'), str(f), str(fd)], check=True)
+def arsiv(ad, kok, ekle=()):
+    d = gzip.open(girdi/ad).read(); i = 0; o = []; n = 0
+    while i < len(d):
+        l = struct.unpack('>H', d[i:i+2])[0]; nm = d[i+2:i+2+l].decode(); b = i + 2 + l; z = struct.unpack('>I', d[b:b+4])[0]; v = d[b+4:b+4+z]; i = b + 4 + z
+        y = kok/nm
+        if nm.endswith('.class') and y.is_file(): v = y.read_bytes(); n += 1
+        o.append([nm, v])
+    for nm in ekle:
+        o.append([nm, (kok/nm).read_bytes()])
+    (cikti/ad.replace('.bin', '.json')).write_text('[\n' + ',\n'.join(json.dumps([a, base64.b64encode(v).decode()]) for a, v in o) + '\n]\n'); print(ad, n, 'sınıf değişti')
+arsiv('runtime-classlib-teavm.bin', is_/'out'); arsiv('compile-classlib-teavm.bin', is_/'jdkout', ['java/io/FileDescriptor.class'])
